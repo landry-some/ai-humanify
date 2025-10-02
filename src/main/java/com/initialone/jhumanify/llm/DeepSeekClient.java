@@ -22,7 +22,7 @@ public class DeepSeekClient implements LlmClient {
 
     private final String apiKey;
     private final String model;
-    private final String baseUrl;     // e.g. https://api.deepseek.com
+    private final String baseUrl;     // e.g. https://api.deepseek.com 或 https://api.deepseek.com/v1
     private final int batchSize;
 
     public DeepSeekClient(String apiKey, String model, int batchSize) {
@@ -32,7 +32,12 @@ public class DeepSeekClient implements LlmClient {
     public DeepSeekClient(String apiKey, String model, String baseUrl, int batchSize, int timeoutSec) {
         this.apiKey = apiKey;
         this.model = model;
-        this.baseUrl = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
+        // 统一补上 /v1
+        String b = (baseUrl == null || baseUrl.isBlank()) ? "https://api.deepseek.com" : baseUrl;
+        b = b.endsWith("/") ? b.substring(0, b.length() - 1) : b;
+        if (!b.endsWith("/v1")) b = b + "/v1";
+        this.baseUrl = b;
+
         this.batchSize = Math.max(1, batchSize);
         this.http = new OkHttpClient.Builder()
                 .connectTimeout(Duration.ofSeconds(20))
@@ -62,8 +67,7 @@ public class DeepSeekClient implements LlmClient {
             } else if (root.isArray()) {
                 appendRenames(out, root);
             } else {
-                // 万一是 {"simple":{...}, "classFqn":{...}...} 这种，也做一个最小解析（可选）
-                // 留空即可，交给上层的兜底逻辑
+                // 万一是 {"simple":{...}, "classFqn":{...}...} 这种，也可忽略；上层有兜底
             }
         }
         return out;
@@ -81,8 +85,7 @@ public class DeepSeekClient implements LlmClient {
             {"role":"user","content": %s}
           ],
           "temperature": 0.2,
-          "stream": false,
-          "response_format": {"type":"json_object"}
+          "stream": false
         }
         """.formatted(jsonQuote(model), jsonQuote(prompt));
 
@@ -112,18 +115,22 @@ public class DeepSeekClient implements LlmClient {
 
     private String buildPrompt(List<String> group) {
         StringBuilder sb = new StringBuilder();
-        sb.append("Given Java snippets, propose semantic renames as a JSON object with key `renames`, ")
-                .append("where `renames` is an array of {kind, old, new}. ")
-                .append("`kind` ∈ {\"class\",\"method\",\"field\",\"var\"}. ")
-                .append("Use *simple* names for `old` (as visible in the snippet), ")
-                .append("and provide meaningful `new` names (e.g., Adder/add/base/value/sum for adders). ")
-                .append("OUTPUT STRICTLY:\n")
-                .append("{\"renames\":[{\"kind\":\"class\",\"old\":\"Foo\",\"new\":\"Adder\"},")
-                .append("{\"kind\":\"method\",\"old\":\"b\",\"new\":\"add\"},")
-                .append("{\"kind\":\"field\",\"old\":\"a\",\"new\":\"base\"},")
-                .append("{\"kind\":\"var\",\"old\":\"x\",\"new\":\"value\"},")
-                .append("{\"kind\":\"var\",\"old\":\"c\",\"new\":\"sum\"}]} \n\n");
-
+        sb.append(
+                "Given Java snippets, propose semantic renames as JSON with key `renames`, " +
+                        "where `renames` is an array of {kind,old,new}.\n" +
+                        "- kind ∈ {\"class\",\"method\",\"field\",\"var\"}.\n" +
+                        "- Use **the META header** to determine original names:\n" +
+                        "  * For class rename, old MUST equal `className` from META (e.g., `a`).\n" +
+                        "  * For method rename, old MUST equal `methodName` from META (e.g., `O0O0`).\n" +
+                        "  * For variables/fields, old is the short identifier visible in the code body.\n" +
+                        "- Provide meaningful `new` names (CamelCase for classes; lowerCamelCase for methods/vars/fields).\n" +
+                        "- If `className` looks obfuscated (length ≤ 2 or matches [a-z]\\d+), STRONGLY propose a class rename for it.\n" +
+                        "OUTPUT STRICT JSON like:\n" +
+                        "{\"renames\":[{\"kind\":\"class\",\"old\":\"Foo\",\"new\":\"Base64Codec\"}," +
+                        "{\"kind\":\"method\",\"old\":\"O0O0\",\"new\":\"encode\"}," +
+                        "{\"kind\":\"method\",\"old\":\"o0O0\",\"new\":\"decode\"}," +
+                        "{\"kind\":\"var\",\"old\":\"x\",\"new\":\"value\"}]}\n\n"
+        );
         sb.append("SNIPPETS:\n");
         for (String s : group) {
             sb.append(s).append("\n\n");
@@ -164,14 +171,19 @@ public class DeepSeekClient implements LlmClient {
             int fence2 = cleaned.indexOf("```", fence + 3);
             if (fence2 > fence) cleaned = cleaned.substring(fence + 3, fence2);
         }
-        // 截取最外层 {}
-        int st = cleaned.indexOf('{');
-        int ed = cleaned.lastIndexOf('}');
-        String json = (st >= 0 && ed > st) ? cleaned.substring(st, ed + 1) : cleaned.trim();
+        // 截取最外层 {} 或 []
+        cleaned = cleaned.trim();
+        int stObj = cleaned.indexOf('{');
+        int stArr = cleaned.indexOf('[');
         try {
-            // 如果是数组开头
-            if (json.startsWith("[")) return om.readTree(json);
-            return om.readTree(json);
+            if (stArr >= 0 && (stObj < 0 || stArr < stObj)) {
+                // 以数组开头
+                return om.readTree(cleaned.substring(stArr));
+            } else if (stObj >= 0) {
+                return om.readTree(cleaned.substring(stObj));
+            } else {
+                return null;
+            }
         } catch (Exception e) {
             return null;
         }
